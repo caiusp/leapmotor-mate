@@ -9,12 +9,29 @@
     <button style="background:#14b8a6;color:white;border:none;border-radius:8px;padding:8px 16px;font-size:13px;font-weight:600;cursor:pointer;align-self:end" type="submit">{{ t('note_save') }}</button>
   </form>
   {% endfor %}
+  {% if charging_places %}
+  <form method="post" action="api/settings/charging-places/reapply" class="flex flex-wrap items-center gap-3 pt-1">
+    <button style="background:#334155;color:white;border:1px solid #475569;border-radius:8px;padding:7px 14px;font-size:13px;font-weight:600;cursor:pointer" type="submit">{{ t('places_reapply') }}</button>
+    {% if charging_places_reapplied is not none %}
+    <span class="text-xs text-teal-300">
+      {% if charging_places_reapplied > 0 %}{{ t('places_reapplied_count').format(n=charging_places_reapplied) }}{% else %}{{ t('places_reapplied_none') }}{% endif %}
+    </span>
+    {% endif %}
+  </form>
+  {% endif %}
   <details>
     <summary class="cursor-pointer font-medium">{{ t('place_add') }}</summary>
     <form id="new-place" method="post" action="api/settings/charging-places" class="flex flex-wrap gap-2 mt-3">
       {% set p = {'name':'', 'latitude':'', 'longitude':'', 'radius_m':100, 'rate':'', 'charge_type':'HOME', 'enabled':true} %}
       {% include 'partials/charging_place_fields.html' %}
       <button style="background:#14b8a6;color:white;border:none;border-radius:8px;padding:8px 16px;font-size:13px;font-weight:600;cursor:pointer;align-self:end" type="submit">{{ t('note_save') }}</button>
+      {% if current_car_position %}
+      <button id="use-car-pos-btn" type="button"
+              data-lat="{{ current_car_position.latitude }}" data-lon="{{ current_car_position.longitude }}"
+              style="background:#0f766e;color:white;border:none;border-radius:8px;padding:8px 14px;font-size:13px;font-weight:600;cursor:pointer;align-self:end">
+        📍 {{ t('place_use_car_pos') }}
+      </button>
+      {% endif %}
       <p class="w-full text-xs text-slate-400">{{ t('place_map_hint') }}</p>
       <div id="charging-place-map" style="height:260px;width:100%"></div>
     </form>
@@ -32,22 +49,45 @@
 (function () {
   const form = document.getElementById('new-place');
   const details = form.closest('details');
-  let placeMap, marker;
+  const useCarBtn = document.getElementById('use-car-pos-btn');
+  let placeMap, marker, circle;
+  function setPoint(lat, lon, zoom) {
+    form.elements.latitude.value = Number(lat).toFixed(6);
+    form.elements.longitude.value = Number(lon).toFixed(6);
+    if (!placeMap) return;
+    const ll = [Number(lat), Number(lon)];
+    const radius = Math.max(25, Math.min(500, Number(form.elements.radius_m.value) || 100));
+    if (marker) marker.setLatLng(ll);
+    else marker = L.marker(ll).addTo(placeMap);
+    if (circle) { circle.setLatLng(ll); circle.setRadius(radius); }
+    else circle = L.circle(ll, {radius: radius, color: '#14b8a6', fillOpacity: 0.15}).addTo(placeMap);
+    if (zoom) placeMap.setView(ll, zoom);
+  }
   details.addEventListener('toggle', function () {
     if (!details.open) return;
     if (!placeMap) {
-      placeMap = L.map('charging-place-map').setView([45, 10], 4);
+      const initLat = useCarBtn ? Number(useCarBtn.dataset.lat) : 45;
+      const initLon = useCarBtn ? Number(useCarBtn.dataset.lon) : 10;
+      placeMap = L.map('charging-place-map').setView([initLat, initLon], useCarBtn ? 15 : 4);
       L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
         attribution:'© OpenStreetMap', referrerPolicy:'origin'
       }).addTo(placeMap);
       placeMap.on('click', function (e) {
-        form.elements.latitude.value=e.latlng.lat.toFixed(6);
-        form.elements.longitude.value=e.latlng.lng.toFixed(6);
-        if (marker) marker.setLatLng(e.latlng);
-        else marker=L.marker(e.latlng).addTo(placeMap);
+        setPoint(e.latlng.lat, e.latlng.lng, null);
       });
     }
     placeMap.invalidateSize();
+  });
+  if (useCarBtn) {
+    useCarBtn.addEventListener('click', function () {
+      setPoint(useCarBtn.dataset.lat, useCarBtn.dataset.lon, 17);
+    });
+  }
+  form.elements.radius_m.addEventListener('input', function () {
+    if (circle) {
+      const r = Number(form.elements.radius_m.value);
+      if (r >= 25 && r <= 500) circle.setRadius(r);
+    }
   });
 })();
 </script>

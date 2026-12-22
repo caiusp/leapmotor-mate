@@ -57,11 +57,17 @@ def test_auto_snapshot_is_per_vehicle_and_editing_place_does_not_change_it(store
 
 @pytest.mark.parametrize('change',[{'latitude':None},{'longitude':None},{'latitude':0,'longitude':0},
  {'latitude':float('nan')},{'longitude':181},{'timestamp_ms':0},
- {'timestamp_ms':int((time.time()-600)*1000)},{'timestamp_ms':int((time.time()+600)*1000)},
- {'gear':'D'},{'speed_kmh':1},{'dc_gun_connected':None},{'dc_gun_connected':True},{'latitude':46}])
+ {'timestamp_ms':int((time.time()+600)*1000)},
+ {'gear':'D'},{'speed_kmh':1},{'dc_gun_connected':True},{'latitude':46}])
 def test_unreliable_or_outside_position_never_matches(store,change):
     place(store)
     assert P.match(store._conn,1,frame(**change)) is None
+
+
+def test_stale_parked_gps_and_unknown_dc_gun_match(store):
+    pid=place(store)
+    assert P.match(store._conn,1,frame(timestamp_ms=int((time.time()-3600)*1000)))['id']==pid
+    assert P.match(store._conn,1,frame(dc_gun_connected=None))['id']==pid
 
 
 def test_overlapping_and_disabled_zones(store):
@@ -71,10 +77,13 @@ def test_overlapping_and_disabled_zones(store):
     assert P.match(store._conn,1,frame())['id']==a
 
 
-def test_reconstructed_charge_does_not_use_current_position(store):
-    place(store)
-    cid=store.create_reconstructed_charge(1,40,'2026-09-25T10:00:00+00:00',frame())
-    assert row(store,cid)['charging_place_id'] is None
+def test_reconstructed_charge_matches_place_and_prices(store):
+    pid=place(store)
+    cid=store.create_reconstructed_charge(1,40,'2026-09-25T10:00:00+00:00',frame(soc=60))
+    r=row(store,cid)
+    assert r['charging_place_id']==pid
+    assert r['location_type']=='HOME'
+    assert r['cost']==round(r['energy_added_kwh']*.3,2)
 
 
 def test_manual_assignment_preserves_cost_and_gps(store):
@@ -279,3 +288,98 @@ def test_group_total_does_not_mark_children_unpriced(store,group_field):
     totals=W.charging_places_context()['charging_place_totals']
     assert totals[0]['cost']==8
     assert totals[0]['unpriced']==0
+
+
+def test_missing_gps_falls_back_to_same_odometer_position_and_trip(store):
+    pid=place(store)
+    # Position at a DIFFERENT odometer must NOT be used
+    store._conn.execute(
+        "INSERT INTO positions (vehicle_id, recorded_at, latitude, longitude, odometer_km) "
+        "VALUES (1, '2026-09-25T09:00:00+00:00', 45.0, 9.0, 990)")
+    store._conn.commit()
+    cid_miss=store.create_charge(1,frame(latitude=0,longitude=0,odometer_km=1000))
+    assert row(store,cid_miss)['charging_place_id'] is None
+
+    # Position at SAME odometer (within 1 km) IS used and saved onto the charge
+    store._conn.execute(
+        "INSERT INTO positions (vehicle_id, recorded_at, latitude, longitude, odometer_km) "
+        "VALUES (1, '2026-09-25T09:55:00+00:00', 45.0, 9.0, 1000)")
+    store._conn.commit()
+    cid_hit=store.create_charge(1,frame(latitude=0,longitude=0,odometer_km=1000.4))
+    r=row(store,cid_hit)
+    assert r['charging_place_id']==pid
+    assert r['location_type']=='HOME'
+    assert (r['latitude'],r['longitude'])==(45.0,9.0)
+
+    # Also falls back to trips.end_lat/end_lon when positions has no matching row
+    store._conn.execute("DELETE FROM positions")
+    store._conn.execute(
+        "INSERT INTO trips (vehicle_id, started_at, ended_at, end_lat, end_lon, end_odometer_km) "
+        "VALUES (1, '2026-09-25T09:30:00+00:00', '2026-09-25T09:50:00+00:00', 45.0, 9.0, 1005)")
+    store._conn.commit()
+    cid_trip=store.create_charge(1,frame(latitude=None,longitude=None,odometer_km=1005))
+    assert row(store,cid_trip)['charging_place_id']==pid
+
+
+def test_finalize_charge_backfills_gps_and_matches_place(store):
+    pid=place(store)
+    # Charge starts in a garage with no GPS and no prior position
+    cid=store.create_charge(1,frame(latitude=0,longitude=0,odometer_km=1000))
+    assert row(store,cid)['charging_place_id'] is None
+    store._conn.execute("UPDATE charges SET started_at='2026-09-25T10:00:00+00:00' WHERE id=?",(cid,))
+    store._conn.commit()
+    # By the time the charge finishes, GPS has a valid fix at Home
+    store.finalize_charge(cid,frame(soc=60,latitude=45.0,longitude=9.0,odometer_km=1000),max_power_kw=3)
+    r=row(store,cid)
+    assert (r['latitude'],r['longitude'])==(45.0,9.0)
+    assert r['charging_place_id']==pid
+    assert r['location_type']=='HOME'
+    assert r['cost']==round(r['energy_added_kwh']*.3,2)
+
+
+def test_current_car_position_and_reapply_endpoint(store):
+    from starlette.testclient import TestClient
+    import main
+    W.set_setting('setup_complete','1')
+    store._conn.execute(
+        "INSERT INTO positions (vehicle_id, recorded_at, latitude, longitude, odometer_km) "
+        "VALUES (1, '2026-09-25T10:00:00+00:00', 45.123456, 9.654321, 1000)")
+    store._conn.commit()
+    ctx=W.charging_places_context()
+    assert ctx['current_car_position']=={'latitude':45.123456,'longitude':9.654321}
+
+    # Create two past unclassified AC charges (one with coords, one with 0,0 + same-odo fallback)
+    # plus one DC charge and one already-classified charge that must NOT be touched.
+    store._conn.execute(
+        "INSERT INTO charges (vehicle_id, started_at, ended_at, energy_added_kwh, latitude, longitude, charge_type, odometer_km) "
+        "VALUES (1,'2026-09-25T08:00:00+00:00','2026-09-25T09:00:00+00:00',10,45.123456,9.654321,'AC',995)")
+    c1=store._conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    store._conn.execute(
+        "INSERT INTO charges (vehicle_id, started_at, ended_at, energy_added_kwh, latitude, longitude, charge_type, odometer_km) "
+        "VALUES (1,'2026-09-25T10:05:00+00:00','2026-09-25T11:00:00+00:00',20,0,0,'AC',1000)")
+    c2=store._conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    store._conn.execute(
+        "INSERT INTO charges (vehicle_id, started_at, ended_at, energy_added_kwh, latitude, longitude, charge_type, odometer_km) "
+        "VALUES (1,'2026-09-25T12:00:00+00:00','2026-09-25T12:30:00+00:00',30,45.123456,9.654321,'DC',1010)")
+    c_dc=store._conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    store._conn.commit()
+
+    pid=place(store,name='Casa',lat=45.123456,rate=.25)
+    store._conn.execute("UPDATE charging_places SET longitude=9.654321 WHERE id=?",(pid,))
+    store._conn.commit()
+
+    client=TestClient(main.app)
+    page=client.get('/costs')
+    assert 'use-car-pos-btn' in page.text
+    assert 'api/settings/charging-places/reapply' in page.text
+
+    res=client.post('/api/settings/charging-places/reapply',follow_redirects=False)
+    assert res.status_code==303
+    assert 'reapplied=2' in res.headers['location']
+    assert row(store,c1)['location_type']=='HOME'
+    assert row(store,c1)['cost']==2.5
+    assert row(store,c2)['location_type']=='HOME'
+    assert row(store,c2)['cost']==5.0
+    assert (row(store,c2)['latitude'],row(store,c2)['longitude'])==(45.123456,9.654321)
+    assert row(store,c_dc)['location_type'] is None
+

@@ -2307,11 +2307,14 @@ class Database:
         # unclassified. Forward-only (the past backlog is untouched) and editable afterwards for the
         # rare public one. Off by default; enabling it is behind an explicit confirm in Settings.
         location_type = "HOME" if self.get_setting("home_charges_default", "0") == "1" else None
+        pos = charging_places.resolve_position(self._conn, vehicle_id, data)
+        lat = pos[0] if pos else data.latitude
+        lon = pos[1] if pos else data.longitude
         cur = self._conn.execute(
             """INSERT INTO charges (vehicle_id, started_at, start_soc, latitude, longitude,
                                     odometer_km, location_type)
                VALUES (?,?,?,?,?,?,?)""",
-            (vehicle_id, started_at or _now_iso(), data.soc, data.latitude, data.longitude,
+            (vehicle_id, started_at or _now_iso(), data.soc, lat, lon,
              _odo_or_none(data), location_type),
         )
         charge_id = cur.lastrowid
@@ -2333,8 +2336,7 @@ class Database:
         charge isn't lost (GitHub #29). Timing is approximate (start = last known low-SoC time,
         end = now); energy = ΔSoC × capacity. Marked reconstructed=1 and typed AC (asleep charges
         are home AC — DC fast-charging keeps the car awake and reporting). max_power_kw is left
-        NULL (unknown) and cost stays NULL until the user confirms the charge type, exactly like a
-        live charge."""
+        NULL (unknown) and cost stays NULL unless a saved charging place matches."""
         energy_added = max(self.soc_kwh(data.soc - start_soc, vehicle_id), 0)
         ended_at = _now_iso()
         try:
@@ -2355,6 +2357,9 @@ class Database:
             log.info("Reconstructed charge skipped — implausible %.0f kW (%.1f kWh in %.1f min)",
                      energy_added / (duration_min / 60.0), energy_added, duration_min)
             return None
+        pos = charging_places.resolve_position(self._conn, vehicle_id, data)
+        lat = pos[0] if pos else data.latitude
+        lon = pos[1] if pos else data.longitude
         cur = self._conn.execute(
             """INSERT INTO charges
                (vehicle_id, started_at, ended_at, start_soc, end_soc, energy_added_kwh,
@@ -2362,10 +2367,18 @@ class Database:
                 close_reason)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,1,'reconstructed')""",
             (vehicle_id, started_at, ended_at, start_soc, data.soc, round(energy_added, 3),
-             duration_min, data.latitude, data.longitude, "AC", _odo_or_none(data)),
+             duration_min, lat, lon, "AC", _odo_or_none(data)),
         )
-        self._conn.commit()
         charge_id = cur.lastrowid
+        place = charging_places.match(self._conn, vehicle_id, data)
+        if place:
+            charging_places.snapshot(self._conn, charge_id, place, 'gps')
+            self._conn.execute("UPDATE charges SET location_type=? WHERE id=?",
+                               (place['charge_type'], charge_id))
+            final = dict(self._conn.execute("SELECT * FROM charges WHERE id=?", (charge_id,)).fetchone())
+            place_cost = charging_places.cost(final)
+            self._conn.execute("UPDATE charges SET cost=? WHERE id=?", (place_cost, charge_id))
+        self._conn.commit()
         log.info("Charge #%d reconstructed — SOC %.1f→%.1f%% | +%.1f kWh (car was asleep/offline)",
                  charge_id, start_soc, data.soc, energy_added)
         return charge_id
@@ -2796,8 +2809,29 @@ class Database:
                 "AND COALESCE(cost_manual, 0) = 0",
                 ("FAST" if charge_type == "DC" else "AC", charge_id))
             self._conn.commit()
-        # Price only this session from its frozen place tariff, after meter guards.
+        # Re-evaluate position & charging place on close (e.g. GPS fix arrived mid-charge or
+        # fallback at same odometer became available), then price from the frozen place tariff.
         final = dict(self._conn.execute("SELECT * FROM charges WHERE id=?", (charge_id,)).fetchone())
+        if charging_places.valid_coords(final.get("latitude"), final.get("longitude")) is None:
+            pos = charging_places.resolve_position(self._conn, final["vehicle_id"], data)
+            if pos is not None:
+                self._conn.execute("UPDATE charges SET latitude=?, longitude=? WHERE id=?",
+                                   (pos[0], pos[1], charge_id))
+                self._conn.commit()
+                final["latitude"], final["longitude"] = pos[0], pos[1]
+        if (final.get("charging_place_id") is None and charge_type != "DC"
+                and not charge["cost_manual"]
+                and getattr(data, "dc_gun_connected", None) is not True):
+            place = charging_places.match(self._conn, final["vehicle_id"], data)
+            if place is None:
+                place = charging_places.match_coords(
+                    self._conn, final["vehicle_id"], final.get("latitude"), final.get("longitude"))
+            if place:
+                charging_places.snapshot(self._conn, charge_id, place, 'gps')
+                self._conn.execute("UPDATE charges SET location_type=? WHERE id=?",
+                                   (place['charge_type'], charge_id))
+                self._conn.commit()
+                final = dict(self._conn.execute("SELECT * FROM charges WHERE id=?", (charge_id,)).fetchone())
         if final.get('charging_place_rate') is not None:
             if charge['cost_manual']:
                 place_cost = charge['cost']

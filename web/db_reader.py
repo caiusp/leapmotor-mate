@@ -12934,7 +12934,29 @@ def charging_places_context():
         ') THEN 1 ELSE 0 END) AS unpriced '
         'FROM charges WHERE vehicle_id=? AND ended_at IS NOT NULL AND charging_place_id IS NOT NULL '
         'GROUP BY charging_place_id,charging_place_name ORDER BY name', (vehicle_id,))]
-    return {'charging_places': places, 'charging_place_totals': totals, 'charging_place_vehicle_id': vehicle_id}
+    pos_row = db.execute(
+        'SELECT latitude, longitude FROM positions '
+        'WHERE vehicle_id=? AND latitude IS NOT NULL AND longitude IS NOT NULL '
+        'AND NOT (latitude = 0 AND longitude = 0) ORDER BY id DESC LIMIT 1',
+        (vehicle_id,),
+    ).fetchone()
+    if not pos_row:
+        pos_row = db.execute(
+            'SELECT end_lat AS latitude, end_lon AS longitude FROM trips '
+            'WHERE vehicle_id=? AND end_lat IS NOT NULL AND end_lon IS NOT NULL '
+            'AND NOT (end_lat = 0 AND end_lon = 0) ORDER BY id DESC LIMIT 1',
+            (vehicle_id,),
+        ).fetchone()
+    current_pos = (
+        {'latitude': round(float(pos_row['latitude']), 6), 'longitude': round(float(pos_row['longitude']), 6)}
+        if pos_row else None
+    )
+    return {
+        'charging_places': places,
+        'charging_place_totals': totals,
+        'charging_place_vehicle_id': vehicle_id,
+        'current_car_position': current_pos,
+    }
 
 
 def save_charging_place(form):
@@ -12990,6 +13012,47 @@ def assign_charging_place(charge_id, place_id):
                        'charging_place_rate=NULL, charging_place_source=NULL WHERE id=?',
                        [(gid,) for gid in group_ids])
         return _update_charge_type(db, charge_id, row['location_type'])
+
+
+def reapply_charging_places():
+    """Retroactively match enabled charging places onto closed, unclassified AC charges."""
+    import charging_places
+    vehicle_id = _current_vehicle_id()
+    if vehicle_id is None:
+        return 0
+    updated = 0
+    with _conn_rw() as db:
+        rows = db.execute(
+            "SELECT * FROM charges WHERE vehicle_id=? AND ended_at IS NOT NULL "
+            "AND charging_place_id IS NULL AND location_type IS NULL "
+            "AND COALESCE(cost_manual, 0) = 0 AND COALESCE(charge_type, 'AC') != 'DC' "
+            "ORDER BY id",
+            (vehicle_id,),
+        ).fetchall()
+        seen = set()
+        for r in rows:
+            cid = r['id']
+            if cid in seen:
+                continue
+            coords = charging_places.valid_coords(r['latitude'], r['longitude'])
+            if coords is None:
+                fb = charging_places.fallback_position(db, vehicle_id, r['odometer_km'])
+                if fb is not None:
+                    db.execute('UPDATE charges SET latitude=?, longitude=? WHERE id=?',
+                               (fb[0], fb[1], cid))
+                    coords = fb
+            if coords is None:
+                continue
+            place = charging_places.match_coords(db, vehicle_id, coords[0], coords[1])
+            if not place:
+                continue
+            group_ids = [cid, *_merged_piece_ids(db, cid)]
+            seen.update(group_ids)
+            for gid in group_ids:
+                charging_places.snapshot(db, gid, place, 'gps')
+            _update_charge_type(db, cid, place['charge_type'])
+            updated += 1
+    return updated
 
 
 # ── Events: what the car did, moment by moment ────────────────────────────────

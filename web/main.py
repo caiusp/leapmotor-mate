@@ -3634,9 +3634,11 @@ async def costs_page(request: Request):
     vehicle, settings = db_reader.get_vehicle()
     prices = db_reader.get_charge_prices()
     cfg = db_reader.get_cost_config()
+    reapplied = request.query_params.get("reapplied")
     return templates.TemplateResponse(request, "costs.html", _ctx(
         page="costs", vehicle=vehicle,
         **db_reader.charging_places_context(),
+        charging_places_reapplied=int(reapplied) if reapplied and reapplied.isdigit() else None,
         settings={**settings, **prices},
         charge_types=db_reader.charge_types_localised(),
         cost_mode=cfg["mode"], cost_modes=cfg["modes"], tou_method=cfg["method"],
@@ -3652,6 +3654,15 @@ async def save_charging_place(request: Request):
     except ValueError as exc:
         return HTMLResponse(i18n.get_t(db_reader.get_language())(str(exc)), status_code=400)
     return RedirectResponse(request.headers.get("x-ingress-path", "") + "/costs#charging-places", status_code=303)
+
+
+@app.post("/api/settings/charging-places/reapply", response_class=HTMLResponse)
+async def reapply_charging_places(request: Request):
+    count = db_reader.reapply_charging_places()
+    return RedirectResponse(
+        request.headers.get("x-ingress-path", "") + f"/costs?reapplied={count}#charging-places",
+        status_code=303,
+    )
 
 
 @app.get("/api/charges/{charge_id}/place", response_class=HTMLResponse)
