@@ -61,7 +61,7 @@
        hx-get="api/charging-live"
        hx-trigger="every 30s"
        hx-swap="innerHTML"
-       hx-on::before-request="if (this.querySelector('form')) event.preventDefault();">
+       hx-on::before-request="if (event.target === this && this.querySelector('form')) event.preventDefault();">
     {% include "partials/charging_live.html" %}
   </div>
 

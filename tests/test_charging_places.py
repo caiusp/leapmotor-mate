@@ -135,6 +135,9 @@ def test_manual_assignment_rejects_other_car_and_allows_open_charge(store):
     store._conn.commit()
 
     client = TestClient(main.app)
+    charges_page = client.get('/charges')
+    assert charges_page.status_code == 200
+    assert 'event.target === this && this.querySelector' in charges_page.text
     live_before = client.get('/api/charging-live')
     assert live_before.status_code == 200
     assert f'id="place-{active}"' in live_before.text
