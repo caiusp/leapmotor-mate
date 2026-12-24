@@ -3691,9 +3691,17 @@ async def set_charge_place(request: Request, charge_id: int):
         key = str(exc) if str(exc).startswith('place_') else 'place_invalid'
         return HTMLResponse(i18n.get_t(db_reader.get_language())(key), status_code=400)
     t = i18n.get_t(db_reader.get_language())
+    place_html = templates.env.get_template("partials/charge_place_line.html").render(charge=charge, t=t)
+    if not charge.get("ended_at"):
+        live = db_reader.open_charge()
+        live_html = (
+            templates.env.get_template("partials/charge_live_cost.html").render(
+                session=live, currency=db_reader.get_currency(), t=t, oob=True)
+            if live and live["id"] == charge_id else ""
+        )
+        return HTMLResponse(place_html + live_html)
     cost_title = t("cost_basis_ac") if (charge.get("location_type") == "HOME" and charge.get("ac_energy_kwh")) \
         else t("cost_basis_dc")
-    place_html = templates.env.get_template("partials/charge_place_line.html").render(charge=charge, t=t)
     badge_html = templates.env.get_template("partials/charge_type_badge.html").render(
         charge=charge, charge_types=db_reader.charge_types_localised(),
         currency=db_reader.get_currency(), t=t, cost_oob=True, cost_title=cost_title, badge_oob=True,

@@ -47,3 +47,11 @@
     </div>
   </div>
 </div>
+{% if session %}
+<div class="mt-3 pt-3 border-t border-slate-700/60 space-y-1">
+  <div id="place-{{ session.id }}" class="text-xs text-slate-400">
+    {% with charge=session %}{% include "partials/charge_place_line.html" %}{% endwith %}
+  </div>
+  {% with oob=false %}{% include "partials/charge_live_cost.html" %}{% endwith %}
+</div>
+{% endif %}

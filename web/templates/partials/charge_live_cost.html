@@ -1,0 +1,8 @@
+{# Live estimated cost for an in-progress charge — shared by charging_live.html and the OOB
+   response of POST /api/charges/{id}/place so choosing a place updates the estimate immediately. #}
+<div id="live-charge-cost-{{ session.id }}"{% if oob %} hx-swap-oob="true"{% endif %} class="text-xs text-slate-400">
+{% if session.live_cost is not none %}
+  {{ t('charge_live_est_cost') }}: <span class="text-teal-300 font-semibold">~ {{ session.live_cost|money }}</span>
+  {% if session.live_energy_kwh > 0 %}<span class="text-slate-500">(+{{ session.live_energy_kwh|dec(1) }} kWh)</span>{% endif %}
+{% endif %}
+</div>

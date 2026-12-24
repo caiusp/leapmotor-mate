@@ -1644,6 +1644,7 @@
     "places_reapply": "Riapplica luoghi alle ricariche non classificate",
     "places_reapplied_count": "Aggiornate {n} ricariche.",
     "places_reapplied_none": "Nessuna ricarica non classificata da aggiornare.",
+    "charge_live_est_cost": "Costo stimato",
     "tyre_set_winter": "Gomme invernali",
     "tyre_set_summer": "Gomme estive",
     "tyre_on_now": "Montate dal {d}",

@@ -10204,15 +10204,44 @@ def newest_unconfirmed_charge_id() -> int:
 
 
 def open_charge() -> dict | None:
-    """The charge in progress (ended_at IS NULL): its id, local start, start SoC and type, or None."""
-    row = _get().execute(
-        "SELECT id, started_at, start_soc, location_type FROM charges WHERE ended_at IS NULL "
+    """The charge in progress (ended_at IS NULL): its id, local start, start SoC, type, place and
+    live estimated energy/cost, or None."""
+    db = _get()
+    vid = _current_vehicle_id()
+    row = db.execute(
+        "SELECT id, started_at, start_soc, location_type, charging_place_id, charging_place_name, "
+        "charging_place_rate, ac_energy_kwh, energy_added_kwh, is_free "
+        "FROM charges WHERE ended_at IS NULL "
         "AND vehicle_id = COALESCE(?, vehicle_id) ORDER BY id DESC LIMIT 1",
-        (_current_vehicle_id(),)).fetchone()
+        (vid,)).fetchone()
     if not row:
         return None
     d = dict(row)
     d["started_at"] = _local_iso(d["started_at"])
+    # Estimate energy added so far: measured wallbox AC energy for HOME when available,
+    # otherwise ΔSoC × battery capacity from the latest position reading.
+    live_kwh = 0.0
+    if d.get("location_type") == "HOME" and (d.get("ac_energy_kwh") or 0) > 0:
+        live_kwh = float(d["ac_energy_kwh"])
+    else:
+        pos = db.execute(
+            "SELECT soc FROM positions WHERE vehicle_id = COALESCE(?, vehicle_id) "
+            "AND soc IS NOT NULL ORDER BY id DESC LIMIT 1", (vid,)).fetchone()
+        if pos and d.get("start_soc") is not None:
+            delta_soc = float(pos["soc"]) - float(d["start_soc"])
+            if delta_soc > 0:
+                live_kwh = max(soc_kwh(delta_soc), 0.0)
+        elif (d.get("energy_added_kwh") or 0) > 0:
+            live_kwh = float(d["energy_added_kwh"])
+    d["live_energy_kwh"] = round(live_kwh, 2)
+    rate = d.get("charging_place_rate")
+    if rate is not None:
+        if d.get("is_free") or d.get("location_type") == "FREE":
+            d["live_cost"] = 0.0
+        else:
+            d["live_cost"] = round(live_kwh * float(rate), 2)
+    else:
+        d["live_cost"] = None
     return d
 
 
@@ -12995,8 +13024,8 @@ def assign_charging_place(charge_id, place_id):
     with _conn_rw() as db:
         row = db.execute('SELECT * FROM charges WHERE id=? AND vehicle_id=?',
                          (charge_id, _current_vehicle_id())).fetchone()
-        if not row or not row['ended_at']:
-            raise ValueError('place_closed_only')
+        if not row:
+            raise ValueError('place_invalid')
         row = dict(row)
         group_ids = [charge_id, *_merged_piece_ids(db, charge_id)]
         if place_id:
@@ -13011,7 +13040,9 @@ def assign_charging_place(charge_id, place_id):
         db.executemany('UPDATE charges SET charging_place_id=NULL, charging_place_name=NULL, '
                        'charging_place_rate=NULL, charging_place_source=NULL WHERE id=?',
                        [(gid,) for gid in group_ids])
-        return _update_charge_type(db, charge_id, row['location_type'])
+        if row['location_type'] in CHARGE_TYPES:
+            return _update_charge_type(db, charge_id, row['location_type'])
+        return dict(db.execute('SELECT * FROM charges WHERE id=?', (charge_id,)).fetchone())
 
 
 def reapply_charging_places():

@@ -114,13 +114,57 @@ def test_zero_rate_free_flag_and_measured_energy(store):
     W.update_charge_type(cid,'HOME',_free=1);assert row(store,cid)['cost']==0
 
 
-def test_manual_assignment_rejects_other_car_and_open_charge(store):
-    pid=place(store,vehicle=2)
-    cid=closed(store)
-    with pytest.raises(ValueError):W.assign_charging_place(cid,pid)
-    pid=place(store)
-    active=store.create_charge(1,frame())
-    with pytest.raises(ValueError):W.assign_charging_place(active,pid)
+def test_manual_assignment_rejects_other_car_and_allows_open_charge(store):
+    from starlette.testclient import TestClient
+    import main
+    W.set_setting('setup_complete', '1')
+    other_pid = place(store, vehicle=2)
+    cid = closed(store)
+    with pytest.raises(ValueError):
+        W.assign_charging_place(cid, other_pid)
+
+    pid = place(store, name='Casa', lat=46, rate=.25)
+    # Active charge starts away from any saved place (so it begins unassigned)
+    active = store.create_charge(1, frame(latitude=45, longitude=9, soc=50))
+    assert row(store, active)['charging_place_id'] is None
+    # Simulate SoC rising to 60% while charging
+    store._conn.execute(
+        "INSERT INTO positions (vehicle_id, recorded_at, soc, charging) "
+        "VALUES (1, '2026-09-25T10:30:00+00:00', 60, 1)")
+    store._conn.execute("UPDATE charges SET started_at='2026-09-25T10:00:00+00:00' WHERE id=?", (active,))
+    store._conn.commit()
+
+    client = TestClient(main.app)
+    live_before = client.get('/api/charging-live')
+    assert live_before.status_code == 200
+    assert f'id="place-{active}"' in live_before.text
+
+    # Assign place while charge is still open
+    r = client.post(f'/api/charges/{active}/place', data=dict(place_id=pid))
+    assert r.status_code == 200
+    assert 'Casa' in r.text
+    assert f'id="live-charge-cost-{active}"' in r.text
+    assert 'hx-swap-oob="true"' in r.text
+    assert row(store, active)['charging_place_id'] == pid
+    assert row(store, active)['location_type'] == 'HOME'
+
+    session = W.open_charge()
+    assert session['charging_place_name'] == 'Casa'
+    assert session['live_energy_kwh'] > 0
+    assert session['live_cost'] == round(session['live_energy_kwh'] * .25, 2)
+
+    # Clear place on open charge, then re-assign it
+    r_clear = client.post(f'/api/charges/{active}/place', data=dict(place_id=''))
+    assert r_clear.status_code == 200
+    assert row(store, active)['charging_place_id'] is None
+    W.assign_charging_place(active, pid)
+
+    # When the charge later finishes, the manually chosen place is preserved and priced
+    store.finalize_charge(active, frame(soc=70, latitude=45, longitude=9), max_power_kw=3)
+    fin = row(store, active)
+    assert fin['charging_place_id'] == pid
+    assert fin['location_type'] == 'HOME'
+    assert fin['cost'] == round(fin['energy_added_kwh'] * .25, 2)
 
 
 # A merged charge used to refuse a place outright ('unmerge first') — cascading the snapshot to

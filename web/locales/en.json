@@ -1644,6 +1644,7 @@
     "places_reapply": "Reapply places to unclassified charges",
     "places_reapplied_count": "Updated {n} charge(s).",
     "places_reapplied_none": "No unclassified charges to update.",
+    "charge_live_est_cost": "Estimated cost",
     "tyre_set_winter": "Winter tyres",
     "tyre_set_summer": "Summer tyres",
     "tyre_on_now": "On the car since {d}",
